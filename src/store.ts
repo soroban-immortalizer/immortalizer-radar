@@ -51,6 +51,7 @@ function createDefaultState(): StoreState {
     latestLedgers: { mainnet: 0, testnet: 0 },
     protocolVersions: { mainnet: 0, testnet: 0 },
     lastScanAt: { mainnet: null, testnet: null },
+    webhooks: [],
   };
 }
 
@@ -75,6 +76,7 @@ export function loadState(): StoreState {
     parsed.latestLedgers ||= { mainnet: 0, testnet: 0 };
     parsed.protocolVersions ||= { mainnet: 0, testnet: 0 };
     parsed.lastScanAt ||= { mainnet: null, testnet: null };
+    parsed.webhooks ||= [];
     return parsed;
   } catch {
     return createDefaultState();

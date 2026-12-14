@@ -5,7 +5,14 @@ export type ContractStatus =
   | 'HEALTHY'
   | 'EXPIRING_SOON'
   | 'CRITICAL'
-  | 'ARCHIVED';
+  | 'ARCHIVED'
+  | 'ERROR'
+  | 'NOT_FOUND';
+
+export interface StorageKeyRef {
+  keyXdr: string;
+  label?: string;
+}
 
 export interface WatchedContract {
   id: string; // `${network}:${contractId}`
@@ -14,6 +21,18 @@ export interface WatchedContract {
   label: string;
   category: 'SAC' | 'DeFi' | 'Token' | 'Custom';
   addedAt: string;
+  storageKeys?: StorageKeyRef[];
+  lastKnownWasmHash?: string | null;
+}
+
+export interface PersistentEntrySnapshot {
+  keyXdr: string;
+  label?: string;
+  liveUntilLedger: number | null;
+  ledgersRemaining: number | null;
+  daysRemaining: number | null;
+  bytes: number;
+  status: ContractStatus;
 }
 
 export interface ContractTtlSnapshot {
@@ -38,6 +57,8 @@ export interface ContractTtlSnapshot {
   estMonthlyRentXlm: string;
   status: ContractStatus;
   fetchError?: string;
+  persistentEntries?: PersistentEntrySnapshot[];
+  rentSource?: 'network_config' | 'heuristic';
 }
 
 export interface ForeverEndowment {
@@ -58,6 +79,17 @@ export interface ForeverEndowment {
   bountyPerBumpXlm: number;
   totalBumps: number;
   lastBumpAt?: string;
+  active: boolean;
+  createdAt: string;
+  onChain?: boolean;
+  txHash?: string;
+  contractAddress?: string;
+}
+
+export interface WebhookConfig {
+  id: string;
+  url: string;
+  events: Array<'WARN' | 'CRITICAL' | 'ARCHIVED' | 'RESURRECTED'>;
   active: boolean;
   createdAt: string;
 }
@@ -85,4 +117,5 @@ export interface StoreState {
   latestLedgers: Record<NetworkId, number>;
   protocolVersions: Record<NetworkId, number>;
   lastScanAt: Record<NetworkId, string | null>;
+  webhooks: WebhookConfig[];
 }
