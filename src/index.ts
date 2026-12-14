@@ -1,11 +1,18 @@
 import crypto from 'node:crypto';
+import { xdr } from '@stellar/stellar-sdk';
 import cors from 'cors';
 import express from 'express';
+import { getKeeperStatus } from './keeper.js';
 import { RadarEngine, SCAN_INTERVAL_MS } from './radar.js';
 import { LEDGERS_PER_DAY, scanContractTtl } from './sorobanRpc.js';
 import { loadState, saveState } from './store.js';
-import { ForeverEndowment, NetworkId, RadarAlert, WatchedContract } from './types.js';
-import { buildTtlMaintenanceXdr } from './xdrBuilder.js';
+import { ForeverEndowment, NetworkId, RadarAlert, WatchedContract, WebhookConfig } from './types.js';
+import {
+  buildEndowmentContractXdr,
+  buildTtlMaintenanceXdr,
+  getEndowmentContractId,
+  submitSignedXdr,
+} from './xdrBuilder.js';
 
 const PORT = Number(process.env.PORT || 4002);
 
@@ -15,6 +22,26 @@ const radar = new RadarEngine(state);
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// Optional API key protection for mutating endpoints
+app.use((req, res, next) => {
+  const apiKey = process.env.RADAR_API_KEY?.trim();
+  if (!apiKey || req.method === 'GET' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const headerKey = req.header('x-api-key')?.trim();
+  const authHeader = req.header('authorization')?.trim();
+  const bearerKey = authHeader?.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : undefined;
+
+  if (headerKey === apiKey || bearerKey === apiKey) {
+    next();
+    return;
+  }
+  res.status(401).json({ error: 'Unauthorized: valid API key required' });
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -26,6 +53,15 @@ app.get('/api/health', (_req, res) => {
     lastScanAt: state.lastScanAt,
     watchedContracts: state.contracts.length,
     activeEndowments: state.endowments.filter((e) => e.active).length,
+    authEnabled: Boolean(process.env.RADAR_API_KEY?.trim()),
+    endowmentContracts: {
+      mainnet: getEndowmentContractId('mainnet'),
+      testnet: getEndowmentContractId('testnet'),
+    },
+    keeper: {
+      mainnet: getKeeperStatus('mainnet'),
+      testnet: getKeeperStatus('testnet'),
+    },
   });
 });
 
@@ -120,7 +156,8 @@ app.post('/api/contracts/:id/xdr', async (req, res) => {
       network: contract.network,
       action,
       contractId: contract.contractId,
-      wasmHash: snap?.wasmHash,
+      wasmHash: snap?.wasmHash ?? contract.lastKnownWasmHash,
+      extraStorageKeys: contract.storageKeys?.map((k) => k.keyXdr),
       sourceAccount,
       extendToLedgers,
     });
@@ -128,6 +165,115 @@ app.post('/api/contracts/:id/xdr', async (req, res) => {
     res.json(built);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build XDR' });
+  }
+});
+
+app.post('/api/contracts/:id/storage-keys', async (req, res) => {
+  try {
+    const id = decodeURIComponent(req.params.id);
+    const contract = state.contracts.find((c) => c.id === id);
+    if (!contract) {
+      res.status(404).json({ error: 'Contract not found' });
+      return;
+    }
+
+    const keyXdr = String(req.body.keyXdr || '').trim();
+    const label = req.body.label ? String(req.body.label).trim() : undefined;
+    try {
+      xdr.LedgerKey.fromXDR(keyXdr, 'base64');
+    } catch {
+      res.status(400).json({ error: 'Invalid base64 LedgerKey XDR' });
+      return;
+    }
+
+    contract.storageKeys ||= [];
+    if (!contract.storageKeys.some((k) => k.keyXdr === keyXdr)) {
+      contract.storageKeys.push({ keyXdr, label });
+    }
+
+    const hasEndowment = state.endowments.some((e) => e.watchedId === id && e.active);
+    const snapshot = await scanContractTtl(contract, hasEndowment, state.snapshots[id]);
+    state.snapshots[id] = snapshot;
+    saveState(state);
+
+    res.status(201).json({ contract, snapshot });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to add storage key' });
+  }
+});
+
+app.delete('/api/contracts/:id/storage-keys', async (req, res) => {
+  const id = decodeURIComponent(req.params.id);
+  const contract = state.contracts.find((c) => c.id === id);
+  if (!contract) {
+    res.status(404).json({ error: 'Contract not found' });
+    return;
+  }
+  const keyXdr = String(req.body.keyXdr || '').trim();
+  contract.storageKeys = (contract.storageKeys || []).filter((k) => k.keyXdr !== keyXdr);
+
+  const hasEndowment = state.endowments.some((e) => e.watchedId === id && e.active);
+  const snapshot = await scanContractTtl(contract, hasEndowment, state.snapshots[id]);
+  state.snapshots[id] = snapshot;
+  saveState(state);
+
+  res.json({ contract, snapshot });
+});
+
+app.post('/api/tx/submit', async (req, res) => {
+  try {
+    const network: NetworkId = req.body.network === 'mainnet' ? 'mainnet' : 'testnet';
+    const signedXdr = String(req.body.signedXdr || '').trim();
+    if (!signedXdr) {
+      res.status(400).json({ error: 'signedXdr is required' });
+      return;
+    }
+
+    const result = await submitSignedXdr(network, signedXdr);
+    if (result.status === 'SUCCESS') {
+      void radar.scanNetwork(network);
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to submit transaction' });
+  }
+});
+
+app.post('/api/endowments/xdr', async (req, res) => {
+  try {
+    const network: NetworkId = req.body.network === 'mainnet' ? 'mainnet' : 'testnet';
+    const action = req.body.action as 'create' | 'harvest' | 'withdraw' | 'claim_bounty';
+    if (!['create', 'harvest', 'withdraw', 'claim_bounty'].includes(action)) {
+      res.status(400).json({ error: 'Valid endowment action required' });
+      return;
+    }
+    const sourceAccount = String(req.body.sourceAccount || '').trim();
+    const targetContractId = String(req.body.targetContractId || '').trim();
+    if (!/^G[A-Z2-7]{55}$/.test(sourceAccount) || !/^C[A-Z2-7]{55}$/.test(targetContractId)) {
+      res.status(400).json({ error: 'Valid sourceAccount (G...) and targetContractId (C...) required' });
+      return;
+    }
+
+    const built = await buildEndowmentContractXdr({
+      network,
+      action,
+      sourceAccount,
+      targetContractId,
+      tokenAddress: req.body.tokenAddress ? String(req.body.tokenAddress).trim() : undefined,
+      principalStroops: req.body.principalStroops ? String(req.body.principalStroops) : undefined,
+      minTtlLedgers: req.body.minTtlLedgers ? Number(req.body.minTtlLedgers) : undefined,
+      extendToLedgers: req.body.extendToLedgers ? Number(req.body.extendToLedgers) : undefined,
+      bountyStroops: req.body.bountyStroops ? String(req.body.bountyStroops) : undefined,
+      cooldownLedgers: req.body.cooldownLedgers ? Number(req.body.cooldownLedgers) : undefined,
+      allowPrincipalFallback: Boolean(req.body.allowPrincipalFallback),
+      amountStroops: req.body.amountStroops ? String(req.body.amountStroops) : undefined,
+      isRestore: Boolean(req.body.isRestore),
+      newLiveUntilLedger: req.body.newLiveUntilLedger ? Number(req.body.newLiveUntilLedger) : undefined,
+    });
+
+    res.json(built);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build endowment XDR' });
   }
 });
 
@@ -168,6 +314,9 @@ app.post('/api/endowments', (req, res) => {
     }
   }
 
+  const txHash = req.body.txHash ? String(req.body.txHash).trim() : undefined;
+  const endowmentContract = getEndowmentContractId(network) || undefined;
+
   const endowment: ForeverEndowment = {
     id: `end_${crypto.randomUUID().slice(0, 8)}`,
     network,
@@ -187,6 +336,9 @@ app.post('/api/endowments', (req, res) => {
     totalBumps: 0,
     active: true,
     createdAt: new Date().toISOString(),
+    onChain: Boolean(txHash),
+    txHash,
+    contractAddress: txHash ? endowmentContract : undefined,
   };
 
   state.endowments.unshift(endowment);
@@ -322,6 +474,49 @@ app.post('/api/simulate-expiry', (req, res) => {
   radar.broadcast('alert', alert);
   radar.broadcast('tick', { network: contract.network });
   res.json({ alert, snapshot: snap, autoResurrected });
+});
+
+app.get('/api/webhooks', (_req, res) => {
+  res.json({ webhooks: state.webhooks });
+});
+
+app.post('/api/webhooks', (req, res) => {
+  const url = String(req.body.url || '').trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    res.status(400).json({ error: 'Valid http(s) webhook URL required' });
+    return;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    res.status(400).json({ error: 'Webhook URL must use http:// or https://' });
+    return;
+  }
+
+  const allowed: WebhookConfig['events'] = ['WARN', 'CRITICAL', 'ARCHIVED', 'RESURRECTED'];
+  const rawEvents = Array.isArray(req.body.events) ? req.body.events : ['CRITICAL', 'ARCHIVED'];
+  const events = rawEvents.filter((e: unknown): e is WebhookConfig['events'][number] =>
+    allowed.includes(e as WebhookConfig['events'][number])
+  );
+
+  const webhook: WebhookConfig = {
+    id: `wh_${crypto.randomUUID().slice(0, 8)}`,
+    url,
+    events: events.length > 0 ? events : ['CRITICAL', 'ARCHIVED'],
+    active: true,
+    createdAt: new Date().toISOString(),
+  };
+
+  state.webhooks.unshift(webhook);
+  saveState(state);
+  res.status(201).json({ webhook });
+});
+
+app.delete('/api/webhooks/:id', (req, res) => {
+  state.webhooks = state.webhooks.filter((w) => w.id !== req.params.id);
+  saveState(state);
+  res.json({ ok: true });
 });
 
 app.get('/api/stream', (req, res) => {
