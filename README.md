@@ -127,7 +127,7 @@ curl -s -X POST http://localhost:4002/api/webhooks \
 | `PORT` | `4002` | HTTP server port |
 | `SCAN_INTERVAL_MS` | `15000` | Background RPC scan interval in milliseconds |
 | `RADAR_API_KEY` | unset | Optional API key; when set, required on all `POST`/`PUT`/`DELETE` routes via `X-API-Key` or `Authorization: Bearer` |
-| `ENDOWMENT_CONTRACT_ID_TESTNET` | unset | Deployed `ForeverEndowmentContract` `C...` address on Testnet |
+| `ENDOWMENT_CONTRACT_ID_TESTNET` | unset | Deployed `ForeverEndowmentContract` `C...` address on Testnet (public instance: `CBGOIMG7CSLOZS2GGQDUKSHUJH7U6JG3KT4SSGNDTYAOTLHIE4VB5YG7`) |
 | `ENDOWMENT_CONTRACT_ID_MAINNET` | unset | Deployed `ForeverEndowmentContract` `C...` address on Mainnet |
 | `ENDOWMENT_CONTRACT_ID` | unset | Fallback `ForeverEndowmentContract` `C...` address |
 | `KEEPER_SECRET_KEY_TESTNET` | unset | Stellar `S...` secret key for autonomous Testnet keeper transactions |
