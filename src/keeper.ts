@@ -1,0 +1,145 @@
+import { Keypair, Networks, TransactionBuilder } from '@stellar/stellar-sdk';
+import { ContractTtlSnapshot, ForeverEndowment, NetworkId, WatchedContract } from './types.js';
+import {
+  buildEndowmentContractXdr,
+  buildTtlMaintenanceXdr,
+  getEndowmentContractId,
+  submitSignedXdr,
+} from './xdrBuilder.js';
+
+export interface KeeperStatus {
+  enabled: boolean;
+  publicKey: string | null;
+  endowmentContractId: string | null;
+  totalSubmitted: number;
+  lastTxHash: string | null;
+  lastError: string | null;
+}
+
+const statsByNetwork: Record<NetworkId, { totalSubmitted: number; lastTxHash: string | null; lastError: string | null }> = {
+  mainnet: { totalSubmitted: 0, lastTxHash: null, lastError: null },
+  testnet: { totalSubmitted: 0, lastTxHash: null, lastError: null },
+};
+
+const lastAttemptMsByContract = new Map<string, number>();
+const KEEPER_COOLDOWN_MS = 5 * 60 * 1000;
+
+function getKeeperKeypair(network: NetworkId): Keypair | null {
+  const secret =
+    network === 'mainnet'
+      ? process.env.KEEPER_SECRET_KEY_MAINNET
+      : process.env.KEEPER_SECRET_KEY_TESTNET;
+  if (!secret || !secret.trim()) return null;
+  try {
+    return Keypair.fromSecret(secret.trim());
+  } catch {
+    return null;
+  }
+}
+
+export function getKeeperStatus(network: NetworkId): KeeperStatus {
+  const kp = getKeeperKeypair(network);
+  return {
+    enabled: Boolean(kp),
+    publicKey: kp ? kp.publicKey() : null,
+    endowmentContractId: getEndowmentContractId(network),
+    ...statsByNetwork[network],
+  };
+}
+
+export interface KeeperExecutionResult {
+  executed: boolean;
+  reason?: string;
+  txHash?: string;
+  bountyTxHash?: string;
+}
+
+export async function executeKeeperMaintenance(params: {
+  network: NetworkId;
+  contract: WatchedContract;
+  snapshot: ContractTtlSnapshot;
+  endowment: ForeverEndowment;
+}): Promise<KeeperExecutionResult> {
+  const { network, contract, snapshot, endowment } = params;
+  const kp = getKeeperKeypair(network);
+  if (!kp) {
+    return { executed: false, reason: 'no_keeper_key' };
+  }
+
+  const now = Date.now();
+  const lastAttempt = lastAttemptMsByContract.get(contract.id) ?? 0;
+  if (now - lastAttempt < KEEPER_COOLDOWN_MS) {
+    return { executed: false, reason: 'cooldown' };
+  }
+  lastAttemptMsByContract.set(contract.id, now);
+
+  const action = snapshot.status === 'ARCHIVED' ? 'restore' : 'extend';
+  const networkPassphrase = network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
+  const extendToLedgers = 535680; // ~32 days
+
+  try {
+    const built = await buildTtlMaintenanceXdr({
+      network,
+      action,
+      contractId: contract.contractId,
+      wasmHash: snapshot.wasmHash ?? contract.lastKnownWasmHash,
+      extraStorageKeys: contract.storageKeys?.map((k) => k.keyXdr),
+      sourceAccount: kp.publicKey(),
+      extendToLedgers,
+    });
+
+    if (!built.simulated) {
+      statsByNetwork[network].lastError = built.simulationError || 'Simulation failed';
+      return { executed: false, reason: statsByNetwork[network].lastError };
+    }
+
+    const tx = TransactionBuilder.fromXDR(built.xdrBase64, networkPassphrase);
+    tx.sign(kp);
+
+    const submitted = await submitSignedXdr(network, tx.toXDR());
+    if (submitted.status !== 'SUCCESS') {
+      statsByNetwork[network].lastError = submitted.message || submitted.status;
+      return { executed: false, reason: statsByNetwork[network].lastError };
+    }
+
+    statsByNetwork[network].totalSubmitted += 1;
+    statsByNetwork[network].lastTxHash = submitted.hash;
+    statsByNetwork[network].lastError = null;
+
+    let bountyTxHash: string | undefined;
+    const endowmentContractId = getEndowmentContractId(network);
+    if (endowmentContractId && endowment.onChain) {
+      try {
+        const newLiveUntilLedger = (snapshot.currentLedger || 0) + extendToLedgers;
+        const bountyBuilt = await buildEndowmentContractXdr({
+          network,
+          action: 'claim_bounty',
+          sourceAccount: kp.publicKey(),
+          targetContractId: contract.contractId,
+          isRestore: action === 'restore',
+          newLiveUntilLedger,
+        });
+        if (bountyBuilt.simulated) {
+          const bountyTx = TransactionBuilder.fromXDR(bountyBuilt.xdrBase64, networkPassphrase);
+          bountyTx.sign(kp);
+          const bountyRes = await submitSignedXdr(network, bountyTx.toXDR());
+          if (bountyRes.status === 'SUCCESS') {
+            bountyTxHash = bountyRes.hash;
+          }
+        }
+      } catch {
+        // Non-fatal if bounty claim fails (e.g. cooldown or not authorized yet)
+      }
+    }
+
+    return {
+      executed: true,
+      txHash: submitted.hash,
+      bountyTxHash,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Keeper execution error';
+    statsByNetwork[network].lastError = msg;
+    return { executed: false, reason: msg };
+  }
+}

@@ -1,14 +1,11 @@
 import crypto from 'node:crypto';
 import { Response } from 'express';
-import { fetchLatestLedgerInfo, LEDGERS_PER_DAY, scanContractTtl } from './sorobanRpc.js';
+import { executeKeeperMaintenance } from './keeper.js';
+import { LEDGERS_PER_DAY, fetchOnChainEndowment, scanContractsBatch } from './sorobanRpc.js';
 import { saveState } from './store.js';
-import {
-  ContractTtlSnapshot,
-  ForeverEndowment,
-  NetworkId,
-  RadarAlert,
-  StoreState,
-} from './types.js';
+import { ForeverEndowment, NetworkId, RadarAlert, StoreState } from './types.js';
+import { dispatchWebhooks } from './webhooks.js';
+import { getEndowmentContractId } from './xdrBuilder.js';
 
 export const SCAN_INTERVAL_MS = Number(process.env.SCAN_INTERVAL_MS || 15000);
 
@@ -68,32 +65,52 @@ export class RadarEngine {
       const contracts = this.state.contracts.filter((c) => c.network === network);
       if (contracts.length === 0) return;
 
-      try {
-        const info = await fetchLatestLedgerInfo(network);
-        if (info.sequence > 0) {
-          this.state.latestLedgers[network] = info.sequence;
-          this.state.protocolVersions[network] = info.protocolVersion;
-        }
-      } catch {
-        // Keep previous ledger on transient RPC error
+      // Sync on-chain endowments if contract ID is configured
+      const endowmentContractId = getEndowmentContractId(network);
+      if (endowmentContractId) {
+        await Promise.all(
+          contracts.map(async (contract) => {
+            const onChain = await fetchOnChainEndowment(network, endowmentContractId, contract);
+            if (onChain) {
+              const idx = this.state.endowments.findIndex(
+                (e) => e.watchedId === contract.id && e.onChain
+              );
+              if (idx >= 0) {
+                this.state.endowments[idx] = {
+                  ...onChain,
+                  createdAt: this.state.endowments[idx].createdAt,
+                };
+              } else {
+                this.state.endowments.unshift(onChain);
+              }
+            }
+          })
+        );
+      }
+
+      const endowedIds = new Set(
+        this.state.endowments.filter((e) => e.network === network && e.active).map((e) => e.watchedId)
+      );
+
+      const batch = await scanContractsBatch(network, contracts, endowedIds, this.state.snapshots);
+      if (batch.latestLedger > 0) {
+        this.state.latestLedgers[network] = batch.latestLedger;
+        this.state.protocolVersions[network] = batch.protocolVersion;
       }
 
       const newAlerts: RadarAlert[] = [];
       const updatedEndowments: ForeverEndowment[] = [];
 
-      const scanned = await Promise.all(
-        contracts.map(async (contract) => {
-          const endowment = this.state.endowments.find(
-            (e) => e.watchedId === contract.id && e.active
-          );
-          const snap = await scanContractTtl(contract, Boolean(endowment));
-          return { contract, snap, endowment };
-        })
-      );
+      for (const contract of contracts) {
+        const snap = batch.snapshots[contract.id];
+        if (!snap) continue;
 
-      for (const { contract, snap, endowment } of scanned) {
         const prev = this.state.snapshots[contract.id];
         this.state.snapshots[contract.id] = snap;
+
+        const endowment = this.state.endowments.find(
+          (e) => e.watchedId === contract.id && e.active
+        );
 
         if (!snap.fetchError && snap.instanceLedgersRemaining !== null) {
           const days = snap.instanceDaysRemaining ?? 0;
@@ -128,15 +145,15 @@ export class RadarEngine {
             newAlerts.push(alert);
           }
 
-          // Auto-bump if endowed and below threshold
+          // Execute real on-chain keeper maintenance if endowed and below threshold
           if (endowment && days <= endowment.autoBumpThresholdDays) {
-            const needed = snap.status === 'ARCHIVED' ? endowment.bountyPerBumpXlm * 2 : endowment.bountyPerBumpXlm;
-            if (endowment.accruedYieldXlm >= needed || endowment.principalXlm >= needed) {
-              if (endowment.accruedYieldXlm >= needed) {
-                endowment.accruedYieldXlm = Number((endowment.accruedYieldXlm - needed).toFixed(4));
-              } else {
-                endowment.principalXlm = Number((endowment.principalXlm - needed).toFixed(4));
-              }
+            const keeperResult = await executeKeeperMaintenance({
+              network,
+              contract,
+              snapshot: snap,
+              endowment,
+            });
+            if (keeperResult.executed) {
               endowment.totalBumps += 1;
               endowment.lastBumpAt = new Date().toISOString();
               updatedEndowments.push(endowment);
@@ -145,6 +162,25 @@ export class RadarEngine {
               snap.instanceLedgersRemaining = bumpedLedgers;
               snap.instanceDaysRemaining = 32;
               snap.status = 'IMMORTAL';
+
+              const resAlert: RadarAlert = {
+                id: `rad_${crypto.randomUUID().slice(0, 8)}`,
+                network,
+                watchedId: contract.id,
+                contractId: contract.contractId,
+                label: contract.label,
+                severity: 'RESURRECTED',
+                title: `${contract.label}: Keeper Extended TTL On-Chain`,
+                details: `Submitted tx ${keeperResult.txHash}${
+                  keeperResult.bountyTxHash ? ` & claimed bounty (${keeperResult.bountyTxHash})` : ''
+                }.`,
+                ledgersRemaining: bumpedLedgers,
+                daysRemaining: 32,
+                createdAt: new Date().toISOString(),
+                simulated: false,
+              };
+              this.state.alerts.unshift(resAlert);
+              newAlerts.push(resAlert);
             }
           }
         }
@@ -163,6 +199,7 @@ export class RadarEngine {
 
       for (const alert of newAlerts) {
         this.broadcast('alert', alert);
+        void dispatchWebhooks(this.state.webhooks, alert);
       }
       for (const end of updatedEndowments) {
         this.broadcast('endowment_updated', end);
