@@ -53,6 +53,17 @@ export class RadarEngine {
     }
   }
 
+  public closeAllClients(): void {
+    for (const client of this.sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore closed streams
+      }
+    }
+    this.sseClients.clear();
+  }
+
   public async scanAll(): Promise<void> {
     await Promise.all([this.scanNetwork('mainnet'), this.scanNetwork('testnet')]);
   }
