@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import test from 'node:test';
 import { xdr } from '@stellar/stellar-sdk';
 import {
@@ -9,7 +10,12 @@ import {
   estimateAnnualRentXlm,
 } from './sorobanRpc.js';
 import { loadState, saveState } from './store.js';
-import { dispatchWebhooks } from './webhooks.js';
+import {
+  deliverWebhook,
+  dispatchWebhooks,
+  signWebhookPayload,
+  validateWebhookUrl,
+} from './webhooks.js';
 
 test('deriveStatus classifies TTL thresholds accurately', () => {
   assert.equal(deriveStatus(null, false), 'ARCHIVED');
@@ -112,4 +118,64 @@ test('saveState and loadState round-trip state cleanly', () => {
   saveState(state);
   const reloaded = loadState();
   assert.equal(reloaded.contracts.length, state.contracts.length);
+});
+
+test('validateWebhookUrl blocks SSRF private/loopback targets and allows public HTTPS', () => {
+  const ok = validateWebhookUrl('https://hooks.slack.com/services/T000/B000/XXXX');
+  assert.equal(ok.ok, true);
+
+  const blockedUrls = [
+    'http://127.0.0.1:4002/hook',
+    'http://localhost:8080/hook',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://10.0.0.1/hook',
+    'http://192.168.1.5/hook',
+    'http://[::1]/hook',
+    'ftp://example.com/hook',
+  ];
+  for (const url of blockedUrls) {
+    const res = validateWebhookUrl(url);
+    assert.equal(res.ok, false, `Expected ${url} to be blocked`);
+  }
+});
+
+test('signWebhookPayload produces standard HMAC-SHA256 hex digest', () => {
+  const payload = JSON.stringify({ hello: 'world' });
+  const secret = 'test-secret-key';
+  const ts = 1700000000;
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(`${ts}.${payload}`)
+    .digest('hex');
+  assert.equal(signWebhookPayload(payload, secret, ts), expected);
+});
+
+test('deliverWebhook attaches HMAC signature and retries transient 500 errors', async () => {
+  const originalFetch = global.fetch;
+  let attempts = 0;
+  let capturedHeaders: Record<string, string> = {};
+
+  global.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    attempts += 1;
+    capturedHeaders = (init?.headers as Record<string, string>) || {};
+    if (attempts === 1) {
+      return new Response('temporary error', { status: 500 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const res = await deliverWebhook(
+      { url: 'https://example.com/webhook', secret: 'my-secret' },
+      { event: 'radar_alert' },
+      { maxRetries: 2, baseDelayMs: 1 }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.status, 200);
+    assert.equal(attempts, 2);
+    assert.ok(capturedHeaders['X-Immortalizer-Timestamp']);
+    assert.match(capturedHeaders['X-Immortalizer-Signature'] || '', /^sha256=[0-9a-f]{64}$/);
+  } finally {
+    global.fetch = originalFetch;
+  }
 });
