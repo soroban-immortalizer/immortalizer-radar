@@ -159,7 +159,14 @@ export async function buildTtlMaintenanceXdr(params: {
 
 export interface BuildEndowmentXdrParams {
   network: NetworkId;
-  action: 'create' | 'harvest' | 'withdraw' | 'claim_bounty';
+  action:
+    | 'create'
+    | 'top_up'
+    | 'harvest'
+    | 'harvest_from_vault'
+    | 'withdraw'
+    | 'claim_bounty'
+    | 'update_config';
   sourceAccount: string;
   targetContractId: string;
   tokenAddress?: string;
@@ -212,6 +219,16 @@ export async function buildEndowmentContractXdr(
       );
       break;
     }
+    case 'top_up': {
+      methodLabel = 'top_up';
+      op = contract.call(
+        'top_up',
+        new Address(params.sourceAccount).toScVal(),
+        new Address(params.targetContractId).toScVal(),
+        nativeToScVal(BigInt(params.amountStroops || '0'), { type: 'i128' })
+      );
+      break;
+    }
     case 'harvest': {
       methodLabel = 'harvest_yield';
       op = contract.call(
@@ -220,6 +237,11 @@ export async function buildEndowmentContractXdr(
         new Address(params.targetContractId).toScVal(),
         nativeToScVal(BigInt(params.amountStroops || '10000000'), { type: 'i128' })
       );
+      break;
+    }
+    case 'harvest_from_vault': {
+      methodLabel = 'harvest_from_vault';
+      op = contract.call('harvest_from_vault', new Address(params.targetContractId).toScVal());
       break;
     }
     case 'withdraw': {
@@ -240,6 +262,20 @@ export async function buildEndowmentContractXdr(
         new Address(params.sourceAccount).toScVal(),
         nativeToScVal(Boolean(params.isRestore), { type: 'bool' }),
         nativeToScVal(params.newLiveUntilLedger ?? 0, { type: 'u32' })
+      );
+      break;
+    }
+    case 'update_config': {
+      methodLabel = 'update_config';
+      op = contract.call(
+        'update_config',
+        new Address(params.sourceAccount).toScVal(),
+        new Address(params.targetContractId).toScVal(),
+        nativeToScVal(params.minTtlLedgers ?? 116305, { type: 'u32' }),
+        nativeToScVal(params.extendToLedgers ?? 535680, { type: 'u32' }),
+        nativeToScVal(BigInt(params.bountyStroops || '2500000'), { type: 'i128' }),
+        nativeToScVal(params.cooldownLedgers ?? 16615, { type: 'u32' }),
+        nativeToScVal(Boolean(params.allowPrincipalFallback), { type: 'bool' })
       );
       break;
     }
