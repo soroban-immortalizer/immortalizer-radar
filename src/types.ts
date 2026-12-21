@@ -92,6 +92,11 @@ export interface WebhookConfig {
   events: Array<'WARN' | 'CRITICAL' | 'ARCHIVED' | 'RESURRECTED'>;
   active: boolean;
   createdAt: string;
+  secret?: string;
+  hasSecret?: boolean;
+  lastDeliveryAt?: string;
+  lastStatus?: number | null;
+  failureCount?: number;
 }
 
 export interface RadarAlert {
