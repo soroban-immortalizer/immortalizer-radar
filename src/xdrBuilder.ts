@@ -166,6 +166,7 @@ export interface BuildEndowmentXdrParams {
     | 'harvest_from_vault'
     | 'withdraw'
     | 'claim_bounty'
+    | 'execute_bump'
     | 'update_config';
   sourceAccount: string;
   targetContractId: string;
@@ -262,6 +263,15 @@ export async function buildEndowmentContractXdr(
         new Address(params.sourceAccount).toScVal(),
         nativeToScVal(Boolean(params.isRestore), { type: 'bool' }),
         nativeToScVal(params.newLiveUntilLedger ?? 0, { type: 'u32' })
+      );
+      break;
+    }
+    case 'execute_bump': {
+      methodLabel = 'execute_bump';
+      op = contract.call(
+        'execute_bump',
+        new Address(params.targetContractId).toScVal(),
+        new Address(params.sourceAccount).toScVal()
       );
       break;
     }

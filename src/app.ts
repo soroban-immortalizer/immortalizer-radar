@@ -300,6 +300,7 @@ export function createApp(state: StoreState, radar: RadarEngine): express.Expres
         | 'harvest_from_vault'
         | 'withdraw'
         | 'claim_bounty'
+        | 'execute_bump'
         | 'update_config';
       if (
         ![
@@ -309,6 +310,7 @@ export function createApp(state: StoreState, radar: RadarEngine): express.Expres
           'harvest_from_vault',
           'withdraw',
           'claim_bounty',
+          'execute_bump',
           'update_config',
         ].includes(action)
       ) {

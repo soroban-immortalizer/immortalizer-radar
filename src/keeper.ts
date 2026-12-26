@@ -76,8 +76,39 @@ export async function executeKeeperMaintenance(params: {
   const action = snapshot.status === 'ARCHIVED' ? 'restore' : 'extend';
   const networkPassphrase = network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
   const extendToLedgers = 535680; // ~32 days
+  const endowmentContractId = getEndowmentContractId(network);
 
   try {
+    // Prefer single-transaction atomic execute_bump when extending live instance+code without extra storage keys
+    if (
+      action === 'extend' &&
+      endowmentContractId &&
+      endowment.onChain &&
+      !(contract.storageKeys && contract.storageKeys.length > 0)
+    ) {
+      const atomicBuilt = await buildEndowmentContractXdr({
+        network,
+        action: 'execute_bump',
+        sourceAccount: kp.publicKey(),
+        targetContractId: contract.contractId,
+      });
+      if (atomicBuilt.simulated) {
+        const atomicTx = TransactionBuilder.fromXDR(atomicBuilt.xdrBase64, networkPassphrase);
+        atomicTx.sign(kp);
+        const atomicSubmitted = await submitSignedXdr(network, atomicTx.toXDR());
+        if (atomicSubmitted.status === 'SUCCESS') {
+          statsByNetwork[network].totalSubmitted += 1;
+          statsByNetwork[network].lastTxHash = atomicSubmitted.hash;
+          statsByNetwork[network].lastError = null;
+          return {
+            executed: true,
+            txHash: atomicSubmitted.hash,
+            bountyTxHash: atomicSubmitted.hash,
+          };
+        }
+      }
+    }
+
     const built = await buildTtlMaintenanceXdr({
       network,
       action,
@@ -107,7 +138,6 @@ export async function executeKeeperMaintenance(params: {
     statsByNetwork[network].lastError = null;
 
     let bountyTxHash: string | undefined;
-    const endowmentContractId = getEndowmentContractId(network);
     if (endowmentContractId && endowment.onChain) {
       try {
         const newLiveUntilLedger = (snapshot.currentLedger || 0) + extendToLedgers;
