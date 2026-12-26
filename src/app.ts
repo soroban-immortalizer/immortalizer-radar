@@ -110,6 +110,9 @@ export function createApp(state: StoreState, radar: RadarEngine): express.Expres
       lines.push(`immortalizer_endowment_tvl_xlm{network="${net}"} ${tvl.toFixed(4)}`);
       lines.push(`immortalizer_latest_ledger{network="${net}"} ${state.latestLedgers[net] ?? 0}`);
       lines.push(`immortalizer_keeper_submitted_total{network="${net}"} ${keeper.totalSubmitted}`);
+      if (keeper.balanceXlm !== null) {
+        lines.push(`immortalizer_keeper_balance_xlm{network="${net}"} ${keeper.balanceXlm}`);
+      }
     }
 
     res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
@@ -127,6 +130,7 @@ export function createApp(state: StoreState, radar: RadarEngine): express.Expres
     }
     const endowments = state.endowments.filter((e) => e.network === network);
     const alerts = state.alerts.filter((a) => a.network === network);
+    const bountyActivities = (state.bountyActivities || []).filter((b) => b.network === network);
 
     res.json({
       network,
@@ -138,6 +142,25 @@ export function createApp(state: StoreState, radar: RadarEngine): express.Expres
       snapshots,
       endowments,
       alerts,
+      bountyActivities,
+    });
+  });
+
+  app.get('/api/bounties', (req, res) => {
+    const network = (req.query.network === 'testnet' ? 'testnet' : 'mainnet') as NetworkId;
+    const activities = (state.bountyActivities || []).filter((b) => b.network === network);
+    const totalBountiesXlm = Number(
+      activities.reduce((sum, b) => sum + b.bountyXlm, 0).toFixed(4)
+    );
+    const uniqueKeepers = new Set(activities.map((b) => b.keeper)).size;
+    res.json({
+      network,
+      activities,
+      stats: {
+        totalBumps: activities.length,
+        totalBountiesXlm,
+        uniqueKeepers,
+      },
     });
   });
 

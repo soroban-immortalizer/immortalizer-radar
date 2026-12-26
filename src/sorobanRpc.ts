@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Address, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { Address, Keypair, scValToNative, xdr } from '@stellar/stellar-sdk';
 import {
   ContractStatus,
   ContractTtlSnapshot,
@@ -55,6 +55,29 @@ async function rpcCall<T>(network: NetworkId, method: string, params?: unknown):
     return json.result as T;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export async function fetchAccountXlmBalance(
+  network: NetworkId,
+  publicKey: string
+): Promise<number | null> {
+  try {
+    const key = xdr.LedgerKey.account(
+      new xdr.LedgerKeyAccount({
+        accountId: Keypair.fromPublicKey(publicKey).xdrPublicKey(),
+      })
+    );
+    const res = await rpcCall<GetLedgerEntriesResult>(network, 'getLedgerEntries', {
+      keys: [key.toXDR('base64')],
+    });
+    const entry = res.entries?.[0];
+    if (!entry) return null;
+    const data = xdr.LedgerEntryData.fromXDR(entry.xdr, 'base64');
+    const stroops = Number(data.account().balance().toString());
+    return Number((stroops / 10_000_000).toFixed(4));
+  } catch {
+    return null;
   }
 }
 

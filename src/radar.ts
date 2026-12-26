@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { Response } from 'express';
-import { executeKeeperMaintenance } from './keeper.js';
+import { executeKeeperMaintenance, refreshKeeperHealth } from './keeper.js';
 import { LEDGERS_PER_DAY, fetchOnChainEndowment, scanContractsBatch } from './sorobanRpc.js';
 import { saveState } from './store.js';
-import { ForeverEndowment, NetworkId, RadarAlert, StoreState } from './types.js';
+import { BountyActivity, ForeverEndowment, NetworkId, RadarAlert, StoreState } from './types.js';
 import { dispatchWebhooks } from './webhooks.js';
 import { getEndowmentContractId } from './xdrBuilder.js';
 
@@ -13,6 +13,7 @@ export class RadarEngine {
   private state: StoreState;
   private sseClients: Set<Response> = new Set();
   private runningNetworks: Set<NetworkId> = new Set();
+  private lowBalanceAlerted: Record<NetworkId, boolean> = { mainnet: false, testnet: false };
   private timer: NodeJS.Timeout | null = null;
 
   constructor(state: StoreState) {
@@ -111,6 +112,30 @@ export class RadarEngine {
 
       const newAlerts: RadarAlert[] = [];
       const updatedEndowments: ForeverEndowment[] = [];
+      const newBounties: BountyActivity[] = [];
+
+      const keeperHealth = await refreshKeeperHealth(network);
+      if (keeperHealth.enabled && keeperHealth.lowBalance && !this.lowBalanceAlerted[network]) {
+        this.lowBalanceAlerted[network] = true;
+        const lowAlert: RadarAlert = {
+          id: `rad_${crypto.randomUUID().slice(0, 8)}`,
+          network,
+          watchedId: `${network}:keeper`,
+          contractId: keeperHealth.publicKey || 'KEEPER',
+          label: `Keeper (${network})`,
+          severity: 'WARN',
+          title: `Keeper XLM Balance Low on ${network}`,
+          details: `Keeper ${keeperHealth.publicKey} has ${keeperHealth.balanceXlm} XLM (below ${keeperHealth.lowBalanceThresholdXlm} XLM threshold). Top up to avoid missed TTL bumps.`,
+          ledgersRemaining: 0,
+          daysRemaining: 0,
+          createdAt: new Date().toISOString(),
+          simulated: false,
+        };
+        this.state.alerts.unshift(lowAlert);
+        newAlerts.push(lowAlert);
+      } else if (keeperHealth.enabled && !keeperHealth.lowBalance) {
+        this.lowBalanceAlerted[network] = false;
+      }
 
       for (const contract of contracts) {
         const snap = batch.snapshots[contract.id];
@@ -192,12 +217,34 @@ export class RadarEngine {
               };
               this.state.alerts.unshift(resAlert);
               newAlerts.push(resAlert);
+
+              if (keeperResult.txHash && keeperResult.keeperPublicKey) {
+                const activity: BountyActivity = {
+                  id: `bnt_${crypto.randomUUID().slice(0, 8)}`,
+                  network,
+                  contractId: contract.contractId,
+                  contractLabel: contract.label,
+                  keeper: keeperResult.keeperPublicKey,
+                  mode: keeperResult.mode || 'extend_and_claim',
+                  bountyXlm:
+                    keeperResult.mode === 'restore_and_claim'
+                      ? endowment.bountyPerBumpXlm * 2
+                      : endowment.bountyPerBumpXlm,
+                  txHash: keeperResult.txHash,
+                  bountyTxHash: keeperResult.bountyTxHash,
+                  createdAt: new Date().toISOString(),
+                };
+                this.state.bountyActivities ||= [];
+                this.state.bountyActivities.unshift(activity);
+                newBounties.push(activity);
+              }
             }
           }
         }
       }
 
       this.state.alerts = this.state.alerts.slice(0, 100);
+      this.state.bountyActivities = (this.state.bountyActivities || []).slice(0, 100);
       this.state.lastScanAt[network] = new Date().toISOString();
       saveState(this.state);
 
@@ -214,6 +261,9 @@ export class RadarEngine {
       }
       for (const end of updatedEndowments) {
         this.broadcast('endowment_updated', end);
+      }
+      for (const bounty of newBounties) {
+        this.broadcast('bounty_activity', bounty);
       }
     } finally {
       this.runningNetworks.delete(network);

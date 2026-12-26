@@ -48,6 +48,7 @@ function createDefaultState(): StoreState {
     snapshots: {},
     endowments: [],
     alerts: [],
+    bountyActivities: [],
     latestLedgers: { mainnet: 0, testnet: 0 },
     protocolVersions: { mainnet: 0, testnet: 0 },
     lastScanAt: { mainnet: null, testnet: null },
@@ -73,6 +74,7 @@ export function loadState(): StoreState {
     parsed.snapshots ||= {};
     parsed.endowments ||= [];
     parsed.alerts ||= [];
+    parsed.bountyActivities ||= [];
     parsed.latestLedgers ||= { mainnet: 0, testnet: 0 };
     parsed.protocolVersions ||= { mainnet: 0, testnet: 0 };
     parsed.lastScanAt ||= { mainnet: null, testnet: null };

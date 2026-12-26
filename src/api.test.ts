@@ -52,6 +52,15 @@ test('GET /api/health and /metrics return expected payloads', async () => {
     const metricsText = await metricsRes.text();
     assert.match(metricsText, /immortalizer_watched_contracts\{network="testnet"\}/);
     assert.match(metricsText, /immortalizer_latest_ledger\{network="testnet"\} 2000/);
+
+    const bountiesRes = await fetch(`${srv.baseUrl}/api/bounties?network=testnet`);
+    assert.equal(bountiesRes.status, 200);
+    const bounties = (await bountiesRes.json()) as {
+      activities: unknown[];
+      stats: { totalBumps: number; totalBountiesXlm: number; uniqueKeepers: number };
+    };
+    assert.equal(Array.isArray(bounties.activities), true);
+    assert.equal(bounties.stats.totalBumps, 0);
   } finally {
     await srv.close();
   }

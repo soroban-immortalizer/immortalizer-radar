@@ -114,11 +114,25 @@ export interface RadarAlert {
   simulated: boolean;
 }
 
+export interface BountyActivity {
+  id: string;
+  network: NetworkId;
+  contractId: string;
+  contractLabel: string;
+  keeper: string;
+  mode: 'execute_bump' | 'extend_and_claim' | 'restore_and_claim';
+  bountyXlm: number;
+  txHash: string;
+  bountyTxHash?: string;
+  createdAt: string;
+}
+
 export interface StoreState {
   contracts: WatchedContract[];
   snapshots: Record<string, ContractTtlSnapshot>;
   endowments: ForeverEndowment[];
   alerts: RadarAlert[];
+  bountyActivities?: BountyActivity[];
   latestLedgers: Record<NetworkId, number>;
   protocolVersions: Record<NetworkId, number>;
   lastScanAt: Record<NetworkId, string | null>;

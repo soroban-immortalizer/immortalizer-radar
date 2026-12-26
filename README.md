@@ -84,7 +84,8 @@ Base URL: `http://localhost:4002`
 | `POST /api/contracts/:id/storage-keys` | Body: `{ keyXdr, label? }`. Validates base64 `xdr.LedgerKey` and tracks its persistent TTL. |
 | `DELETE /api/contracts/:id/storage-keys` | Body: `{ keyXdr }`. Stops tracking a persistent storage key. |
 | `POST /api/tx/submit` | Body: `{ network, signedXdr }`. Submits signed XDR to Soroban RPC, polls confirmation, and triggers a rescan on `SUCCESS`. |
-| `POST /api/endowments/xdr` | Body: `{ network, action: "create" \| "harvest" \| "withdraw" \| "claim_bounty", sourceAccount, targetContractId, ... }`. Builds and simulates a `ForeverEndowmentContract` invocation XDR. |
+| `POST /api/endowments/xdr` | Body: `{ network, action: "create" \| "top_up" \| "harvest" \| "harvest_from_vault" \| "withdraw" \| "claim_bounty" \| "execute_bump" \| "update_config", sourceAccount, targetContractId, ... }`. Builds and simulates a `ForeverEndowmentContract` invocation XDR. |
+| `GET /api/bounties?network=mainnet\|testnet` | Returns recorded keeper & bounty payout activities and summary stats (`totalBumps`, `totalBountiesXlm`, `uniqueKeepers`). |
 | `POST /api/endowments` | Attaches a simulated (or records an `onChain` via `txHash`) Forever Endowment. |
 | `POST /api/endowments/:id/harvest` | Simulates 1-month yield harvest & TTL bump on local simulated endowments. |
 | `POST /api/endowments/:id/withdraw` | Deactivates a local simulated endowment. |
@@ -92,7 +93,7 @@ Base URL: `http://localhost:4002`
 | `GET /api/webhooks` | Lists registered alert webhooks. |
 | `POST /api/webhooks` | Body: `{ url, events?: Array<"WARN"\|"CRITICAL"\|"ARCHIVED"\|"RESURRECTED"> }`. Registers an `http(s)://` webhook. |
 | `DELETE /api/webhooks/:id` | Deletes a webhook by ID. |
-| `GET /api/stream` | Server-Sent Events stream (`connected`, `tick`, `alert`, `endowment_updated`). |
+| `GET /api/stream` | Server-Sent Events stream (`connected`, `tick`, `alert`, `endowment_updated`, `bounty_activity`). |
 
 ---
 
@@ -132,6 +133,7 @@ curl -s -X POST http://localhost:4002/api/webhooks \
 | `ENDOWMENT_CONTRACT_ID` | unset | Fallback `ForeverEndowmentContract` `C...` address |
 | `KEEPER_SECRET_KEY_TESTNET` | unset | Stellar `S...` secret key for autonomous Testnet keeper transactions |
 | `KEEPER_SECRET_KEY_MAINNET` | unset | Stellar `S...` secret key for autonomous Mainnet keeper transactions |
+| `KEEPER_LOW_BALANCE_XLM` | `5` | XLM balance threshold below which keeper health triggers a `WARN` alert and webhook |
 | `ALERT_WEBHOOK_URL` | unset | Optional global webhook URL receiving all `radar_alert` payloads |
 
 ---

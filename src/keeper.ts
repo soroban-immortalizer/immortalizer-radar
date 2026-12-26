@@ -1,4 +1,5 @@
 import { Keypair, Networks, TransactionBuilder } from '@stellar/stellar-sdk';
+import { fetchAccountXlmBalance } from './sorobanRpc.js';
 import { ContractTtlSnapshot, ForeverEndowment, NetworkId, WatchedContract } from './types.js';
 import {
   buildEndowmentContractXdr,
@@ -7,18 +8,49 @@ import {
   submitSignedXdr,
 } from './xdrBuilder.js';
 
+export const KEEPER_LOW_BALANCE_XLM = Number(process.env.KEEPER_LOW_BALANCE_XLM || 5);
+const BALANCE_CACHE_MS = 60_000;
+
 export interface KeeperStatus {
   enabled: boolean;
   publicKey: string | null;
   endowmentContractId: string | null;
+  balanceXlm: number | null;
+  lowBalance: boolean;
+  lowBalanceThresholdXlm: number;
+  lastBalanceCheckAt: string | null;
   totalSubmitted: number;
   lastTxHash: string | null;
   lastError: string | null;
 }
 
-const statsByNetwork: Record<NetworkId, { totalSubmitted: number; lastTxHash: string | null; lastError: string | null }> = {
-  mainnet: { totalSubmitted: 0, lastTxHash: null, lastError: null },
-  testnet: { totalSubmitted: 0, lastTxHash: null, lastError: null },
+const statsByNetwork: Record<
+  NetworkId,
+  {
+    balanceXlm: number | null;
+    lastBalanceCheckAt: string | null;
+    lastBalanceCheckMs: number;
+    totalSubmitted: number;
+    lastTxHash: string | null;
+    lastError: string | null;
+  }
+> = {
+  mainnet: {
+    balanceXlm: null,
+    lastBalanceCheckAt: null,
+    lastBalanceCheckMs: 0,
+    totalSubmitted: 0,
+    lastTxHash: null,
+    lastError: null,
+  },
+  testnet: {
+    balanceXlm: null,
+    lastBalanceCheckAt: null,
+    lastBalanceCheckMs: 0,
+    totalSubmitted: 0,
+    lastTxHash: null,
+    lastError: null,
+  },
 };
 
 const lastAttemptMsByContract = new Map<string, number>();
@@ -37,13 +69,40 @@ function getKeeperKeypair(network: NetworkId): Keypair | null {
   }
 }
 
+export async function refreshKeeperHealth(network: NetworkId): Promise<KeeperStatus> {
+  const kp = getKeeperKeypair(network);
+  const st = statsByNetwork[network];
+  if (!kp) {
+    return getKeeperStatus(network);
+  }
+  const now = Date.now();
+  if (now - st.lastBalanceCheckMs >= BALANCE_CACHE_MS) {
+    const bal = await fetchAccountXlmBalance(network, kp.publicKey());
+    if (bal !== null) {
+      st.balanceXlm = bal;
+    }
+    st.lastBalanceCheckMs = now;
+    st.lastBalanceCheckAt = new Date(now).toISOString();
+  }
+  return getKeeperStatus(network);
+}
+
 export function getKeeperStatus(network: NetworkId): KeeperStatus {
   const kp = getKeeperKeypair(network);
+  const st = statsByNetwork[network];
+  const lowBalance =
+    Boolean(kp) && st.balanceXlm !== null && st.balanceXlm < KEEPER_LOW_BALANCE_XLM;
   return {
     enabled: Boolean(kp),
     publicKey: kp ? kp.publicKey() : null,
     endowmentContractId: getEndowmentContractId(network),
-    ...statsByNetwork[network],
+    balanceXlm: st.balanceXlm,
+    lowBalance,
+    lowBalanceThresholdXlm: KEEPER_LOW_BALANCE_XLM,
+    lastBalanceCheckAt: st.lastBalanceCheckAt,
+    totalSubmitted: st.totalSubmitted,
+    lastTxHash: st.lastTxHash,
+    lastError: st.lastError,
   };
 }
 
@@ -52,6 +111,8 @@ export interface KeeperExecutionResult {
   reason?: string;
   txHash?: string;
   bountyTxHash?: string;
+  keeperPublicKey?: string;
+  mode?: 'execute_bump' | 'extend_and_claim' | 'restore_and_claim';
 }
 
 export async function executeKeeperMaintenance(params: {
@@ -104,6 +165,8 @@ export async function executeKeeperMaintenance(params: {
             executed: true,
             txHash: atomicSubmitted.hash,
             bountyTxHash: atomicSubmitted.hash,
+            keeperPublicKey: kp.publicKey(),
+            mode: 'execute_bump',
           };
         }
       }
@@ -166,6 +229,8 @@ export async function executeKeeperMaintenance(params: {
       executed: true,
       txHash: submitted.hash,
       bountyTxHash,
+      keeperPublicKey: kp.publicKey(),
+      mode: action === 'restore' ? 'restore_and_claim' : 'extend_and_claim',
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Keeper execution error';
